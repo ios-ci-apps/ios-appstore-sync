@@ -76,13 +76,16 @@ def build_parser() -> argparse.ArgumentParser:
         "--sync-iap",
         action="store_true",
         default=False,
-        help="Enable syncing inAppPurchases v2, localizations, and price schedules (IAP pricing is immediate).",
+        help=(
+            "Enable syncing inAppPurchases v2, localizations, price schedules (immediate), "
+            "and any configured IAP reviewScreenshot PNGs."
+        ),
     )
     p_sync.add_argument(
         "--sync-screenshots",
         action="store_true",
         default=False,
-        help="Enable syncing app screenshots and IAP review screenshots.",
+        help="Enable syncing framed app screenshots to the editable draft version.",
     )
     p_sync.add_argument(
         "--allow-live-changes",

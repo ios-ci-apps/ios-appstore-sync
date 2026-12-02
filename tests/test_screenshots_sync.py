@@ -794,3 +794,185 @@ def test_sync_metadata_screenshot_gating_and_dry_run(tmp_path: Path) -> None:
     )
     assert any(e.resource == "screenshots" and e.action == "SKIPPED" for e in report_skipped.entries)
     assert all(m == "GET" for m in methods)
+
+
+def test_sync_iap_uploads_review_screenshot_without_sync_screenshots(tmp_path: Path) -> None:
+    review_png = tmp_path / "review-screenshots" / "tip-jar-review.png"
+    review_bytes = _save_png(review_png, (1320, 2868), mode="RGB", color=(181, 112, 122))
+    review_md5 = hashlib.md5(review_bytes).hexdigest()
+
+    shots_dir = tmp_path / "framed"
+    _save_png(shots_dir / "en-US" / "01-home.png", (1320, 2868), color=(30, 60, 90))
+
+    config = parse_metadata(
+        {
+            "schemaVersion": 1,
+            "bundleId": "com.example.app",
+            "version": "1.0.0",
+            "primaryLocale": "en-US",
+            "localizations": {"en-US": {"name": "App", "description": "Desc"}},
+            "screenshots": {"displayType": "APP_IPHONE_69", "directory": "framed"},
+            "inAppPurchases": [
+                {
+                    "productId": "com.example.tip.small",
+                    "referenceName": "Small Tip",
+                    "type": "CONSUMABLE",
+                    "reviewScreenshot": "review-screenshots/tip-jar-review.png",
+                    "localizations": {
+                        "en-US": {
+                            "name": "Small Tip",
+                            "description": "A small tip to support the developer.",
+                        }
+                    },
+                }
+            ],
+        },
+        source_path=tmp_path / "metadata.json",
+    )
+
+    upload_server = MockUploadServer()
+    iap_exists = False
+
+    def transport(
+        method: str,
+        url: str,
+        headers: dict[str, str],
+        body: bytes | None,
+        timeout: float,
+    ) -> HTTPResponse:
+        nonlocal iap_exists
+        parsed = urlparse(url)
+        if parsed.netloc == "uploads.apple.example":
+            return upload_server.transport(method, url, headers, body, timeout)
+        path = parsed.path
+        if (
+            path.startswith("/v1/inAppPurchaseAppStoreReviewScreenshots")
+            or path.endswith("/appStoreReviewScreenshot")
+        ):
+            return upload_server.transport(method, url, headers, body, timeout)
+
+        payload = json.loads(body.decode("utf-8")) if body else None
+        if method == "GET" and path == "/v1/apps":
+            resp = {"data": [{"id": "app-1", "attributes": {"bundleId": "com.example.app"}}]}
+        elif method == "GET" and path == "/v1/apps/app-1/appStoreVersions":
+            resp = {
+                "data": [
+                    {
+                        "id": "ver-1",
+                        "attributes": {
+                            "versionString": "1.0.0",
+                            "appStoreState": "PREPARE_FOR_SUBMISSION",
+                        },
+                    }
+                ]
+            }
+        elif method == "GET" and path == "/v1/apps/app-1/appInfos":
+            resp = {"data": [{"id": "info-1", "attributes": {"appStoreState": "PREPARE_FOR_SUBMISSION"}}]}
+        elif method == "GET" and path == "/v1/apps/app-1/inAppPurchasesV2":
+            if iap_exists:
+                resp = {
+                    "data": [
+                        {
+                            "id": "iap-1",
+                            "type": "inAppPurchases",
+                            "attributes": {
+                                "productId": "com.example.tip.small",
+                                "name": "Small Tip",
+                                "inAppPurchaseType": "CONSUMABLE",
+                            },
+                        }
+                    ]
+                }
+            else:
+                resp = {"data": []}
+        elif method == "POST" and path == "/v2/inAppPurchases":
+            iap_exists = True
+            return HTTPResponse(
+                201,
+                {},
+                json.dumps(
+                    {
+                        "data": {
+                            "id": "iap-1",
+                            "type": "inAppPurchases",
+                            "attributes": payload["data"]["attributes"],
+                        }
+                    }
+                ).encode("utf-8"),
+            )
+        elif method == "POST":
+            return HTTPResponse(
+                201,
+                {},
+                json.dumps({"data": {"id": "created-1", "attributes": payload["data"]["attributes"]}}).encode("utf-8"),
+            )
+        else:
+            resp = {"data": []}
+        return HTTPResponse(200, {}, json.dumps(resp).encode("utf-8"))
+
+    # 1. Dry-run with sync_iap=True and sync_screenshots=False previews IAP review screenshot
+    #    and skips app screenshots without mutating anything.
+    dry_client = ASCClient(_dummy_auth(), read_only=True, transport=transport)
+    dry_report = sync_metadata(
+        dry_client,
+        config,
+        SyncOptions(dry_run=True, sync_iap=True, sync_screenshots=False),
+    )
+    assert any(
+        e.resource == "inAppPurchaseReviewScreenshot"
+        and e.target == "com.example.tip.small"
+        and e.action == "CREATE"
+        for e in dry_report.entries
+    )
+    assert any(e.resource == "screenshots" and e.action == "SKIPPED" for e in dry_report.entries)
+    assert upload_server.api_calls == []
+
+    # 2. Live sync with sync_iap=True and sync_screenshots=False creates the IAP and uploads
+    #    its review screenshot, while leaving app screenshots skipped.
+    live_client = ASCClient(_dummy_auth(), read_only=False, transport=transport)
+    live_report = sync_metadata(
+        live_client,
+        config,
+        SyncOptions(dry_run=False, sync_iap=True, sync_screenshots=False),
+    )
+    assert any(
+        e.resource == "inAppPurchaseReviewScreenshot"
+        and e.target == "com.example.tip.small"
+        and e.action == "CREATE"
+        for e in live_report.entries
+    )
+    assert any(e.resource == "screenshots" and e.action == "SKIPPED" for e in live_report.entries)
+    assert ("POST", "/v1/inAppPurchaseAppStoreReviewScreenshots") in [
+        (m, p) for m, p, _ in upload_server.api_calls
+    ]
+    assert list(upload_server.uploaded_chunks.values()) == [review_bytes]
+
+    # 3. Idempotent re-run when ASC already holds the same MD5 reports UNCHANGED.
+    upload_server.existing_iap_review_shot["iap-1"] = {
+        "id": "rev-1",
+        "attributes": {"sourceFileChecksum": review_md5},
+    }
+    upload_server.api_calls.clear()
+    second_report = sync_metadata(
+        live_client,
+        config,
+        SyncOptions(dry_run=False, sync_iap=True, sync_screenshots=False),
+    )
+    assert any(
+        e.resource == "inAppPurchaseReviewScreenshot"
+        and e.target == "com.example.tip.small"
+        and e.action == "UNCHANGED"
+        for e in second_report.entries
+    )
+    assert all(m == "GET" for m, _, _ in upload_server.api_calls)
+
+    # 4. Dry-run with sync_iap=False and sync_screenshots=True does NOT emit misleading IAP
+    #    review screenshot entries (IAPs are skipped under --sync-iap).
+    upload_server.api_calls.clear()
+    shots_only_report = sync_metadata(
+        dry_client,
+        config,
+        SyncOptions(dry_run=True, sync_iap=False, sync_screenshots=True),
+    )
+    assert not any(e.resource == "inAppPurchaseReviewScreenshot" for e in shots_only_report.entries)
+    assert any(e.resource == "inAppPurchases" and e.action == "SKIPPED" for e in shots_only_report.entries)

@@ -453,6 +453,31 @@ def validate_metadata_dict(
                                 )
                             user_facing_fields.append((f"{loc_prefix}.description", loc_desc))
 
+                review_shot = iap.get("reviewScreenshot")
+                if review_shot is not None and review_shot != "":
+                    if not isinstance(review_shot, str):
+                        result.add_error(f"{prefix}.reviewScreenshot", "must be a file path string.")
+                    elif base_dir is not None:
+                        from ios_appstore_sync.screenshots_sync import (
+                            ScreenshotValidationError,
+                            _ensure_within_base,
+                            inspect_png,
+                        )
+
+                        raw_shot_path = Path(review_shot)
+                        shot_path = (
+                            raw_shot_path if raw_shot_path.is_absolute() else (base_dir / raw_shot_path)
+                        )
+                        try:
+                            safe_shot_path = _ensure_within_base(
+                                shot_path,
+                                base_dir,
+                                label=f"{prefix}.reviewScreenshot",
+                            )
+                            inspect_png(safe_shot_path, display_type=None, require_opaque_rgb=True)
+                        except ScreenshotValidationError as exc:
+                            result.add_error(f"{prefix}.reviewScreenshot", str(exc))
+
     # 8. Reserved subscriptionGroups (Phase 2 guard)
     raw_sub_groups = raw.get("subscriptionGroups")
     if raw_sub_groups is not None:
