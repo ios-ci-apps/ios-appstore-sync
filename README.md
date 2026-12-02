@@ -9,11 +9,11 @@ A reusable CLI and composite GitHub Action that validates metadata, composites b
 - **Idempotent ASC sync (`sync`)**: Authenticates with an App Store Connect ES256 API key and syncs two distinct scopes:
   - **Editable version draft resources** (only affect the editable draft version until you submit in App Store Connect):
     - `appInfoLocalizations`, `appStoreVersionLocalizations`, `copyright`, `categories`, and `appStoreReviewDetails`
-    - Optional `appScreenshotSets` / `appScreenshots` (upload-before-delete with chunked upload, MD5 commit, and `assetDeliveryState` polling) and `inAppPurchaseAppStoreReviewScreenshots` (`--sync-screenshots`)
+    - Optional `appScreenshotSets` / `appScreenshots` (upload-before-delete with chunked upload, MD5 commit, and `assetDeliveryState` polling via `--sync-screenshots`)
   - **Immediate app-level settings** (`startDate: null` — take effect immediately on the live App Store even while editing a draft version):
     - Optional `appAvailabilities` v2 (`--sync-availability`)
     - Optional `appPriceSchedules` for free or paid-upfront apps (`--sync-pricing`)
-    - Optional `inAppPurchases` v2 (`CONSUMABLE`, `NON_CONSUMABLE`, `NON_RENEWING_SUBSCRIPTION`), localizations, and immediate IAP price schedules (`--sync-iap`)
+    - Optional `inAppPurchases` v2 (`CONSUMABLE`, `NON_CONSUMABLE`, `NON_RENEWING_SUBSCRIPTION`), localizations, immediate IAP price schedules, and `inAppPurchaseAppStoreReviewScreenshots` (`--sync-iap`)
 - **Safe by default**:
   - `dry-run` defaults to `true` — reads live ASC state, prints a `CREATE` / `UPDATE` / `UNCHANGED` / `SKIPPED` diff table (tagging immediate app-level mutations as `[LIVE — app-level, immediate]` and writing to `$GITHUB_STEP_SUMMARY` when set), and issues **zero** mutating HTTP requests.
   - Refuses to mutate `IN_REVIEW`, `READY_FOR_SALE`, `READY_FOR_DISTRIBUTION`, `WAITING_FOR_REVIEW`, or other non-editable versions and `appInfos`.
@@ -49,8 +49,8 @@ A reusable CLI and composite GitHub Action that validates metadata, composites b
 | `dry-run` | | `true` | Read-only diff mode; issues zero mutating API requests |
 | `sync-availability` | | `false` | Sync `appAvailabilities` v2 when `availability` is configured (**app-level, immediate**) |
 | `sync-pricing` | | `false` | Sync `appPriceSchedules` when `appPricing` is configured (**app-level, immediate**) |
-| `sync-iap` | | `false` | Sync `inAppPurchases` v2, localizations, and price schedules (**IAP pricing is immediate**) |
-| `sync-screenshots` | | `false` | Upload framed app screenshots and IAP review screenshots to the draft version |
+| `sync-iap` | | `false` | Sync `inAppPurchases` v2, localizations, price schedules (**IAP pricing is immediate**), and configured IAP review screenshots |
+| `sync-screenshots` | | `false` | Upload framed app screenshots to the draft version |
 | `allow-live-changes` | | `false` | Confirm immediate app-level mutations (availability, app pricing, IAP pricing) when the app already has a live/released version |
 | `screenshot-display-type` | | `""` | Override ASC display type (`APP_IPHONE_69`, `APP_IPHONE_67`, etc.) |
 | `api-key-id`, `api-issuer-id` | for `sync` | `""` | App Store Connect API Key ID and Issuer ID |

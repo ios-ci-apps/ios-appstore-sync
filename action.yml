@@ -28,10 +28,10 @@ inputs:
     description: Set to "true" to sync appPriceSchedules (app-level, immediate effect on live apps) when appPricing is configured.
     default: "false"
   sync-iap:
-    description: Set to "true" to sync inAppPurchases v2, localizations, and price schedules (IAP pricing is immediate on live apps).
+    description: Set to "true" to sync inAppPurchases v2, localizations, price schedules (immediate on live apps), and configured IAP review screenshots.
     default: "false"
   sync-screenshots:
-    description: Set to "true" to upload framed app screenshots and IAP review screenshots to the editable draft version.
+    description: Set to "true" to upload framed app screenshots to the editable draft version.
     default: "false"
   allow-live-changes:
     description: Set to "true" to confirm immediate app-level mutations (availability, app pricing, IAP pricing) when the app already has a live/released version.

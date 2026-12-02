@@ -1268,9 +1268,13 @@ def _sync_screenshots_phase(
         configured_dir = rel if rel.is_absolute() else (metadata_base / rel)
         shots_base_dir = metadata_base
 
-    if not options.sync_screenshots:
-        if configured_dir is not None or has_iap_review_shots:
-            report.add("SKIPPED", "screenshots", config.version, "--sync-screenshots not enabled")
+    run_app_shots = options.sync_screenshots and configured_dir is not None
+    run_iap_review_shots = options.sync_iap and has_iap_review_shots
+
+    if not options.sync_screenshots and configured_dir is not None:
+        report.add("SKIPPED", "screenshots", config.version, "--sync-screenshots not enabled")
+
+    if not run_app_shots and not run_iap_review_shots:
         return
 
     from ios_appstore_sync.screenshots_sync import (
@@ -1278,7 +1282,7 @@ def _sync_screenshots_phase(
         sync_iap_review_screenshots,
     )
 
-    if configured_dir is not None:
+    if run_app_shots and configured_dir is not None:
         display_type = (
             options.screenshot_display_type
             or (config.screenshots.display_type if config.screenshots else None)
@@ -1294,7 +1298,7 @@ def _sync_screenshots_phase(
             base_dir=shots_base_dir,
         )
 
-    if has_iap_review_shots:
+    if run_iap_review_shots:
         sync_iap_review_screenshots(
             client=client,
             iap_ids=iap_ids,

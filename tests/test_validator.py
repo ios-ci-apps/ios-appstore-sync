@@ -223,3 +223,47 @@ def test_cli_validate_exit_codes(tmp_path: Path) -> None:
     bad = tmp_path / "bad.json"
     bad.write_text(json.dumps({"schemaVersion": 99}), encoding="utf-8")
     assert cli_main(["validate", "--metadata", str(bad)]) == 1
+
+
+def test_iap_review_screenshot_validation(tmp_path: Path) -> None:
+    from PIL import Image
+
+    review_dir = tmp_path / "review"
+    review_dir.mkdir()
+    good_png = review_dir / "tip.png"
+    Image.new("RGB", (1320, 2868), color=(251, 246, 242)).save(good_png, format="PNG")
+
+    rgba_png = review_dir / "alpha.png"
+    Image.new("RGBA", (1320, 2868), color=(251, 246, 242, 128)).save(rgba_png, format="PNG")
+
+    def _meta_with_shot(shot: str) -> Path:
+        raw = _base_metadata()
+        raw["inAppPurchases"] = [
+            {
+                "productId": "com.example.app.tip",
+                "referenceName": "Tip",
+                "type": "CONSUMABLE",
+                "reviewScreenshot": shot,
+                "localizations": {
+                    "en-US": {"name": "Tip", "description": "A small tip to support the developer."}
+                },
+            }
+        ]
+        path = tmp_path / "metadata.json"
+        path.write_text(json.dumps(raw), encoding="utf-8")
+        return path
+
+    res_ok = validate_metadata_file(_meta_with_shot("review/tip.png"))
+    assert res_ok.ok, res_ok.format_report()
+
+    res_missing = validate_metadata_file(_meta_with_shot("review/missing.png"))
+    assert not res_missing.ok
+    assert any(i.path == "inAppPurchases[0].reviewScreenshot" for i in res_missing.errors)
+
+    res_rgba = validate_metadata_file(_meta_with_shot("review/alpha.png"))
+    assert not res_rgba.ok
+    assert any("opaque RGB" in i.message for i in res_rgba.errors)
+
+    res_escape = validate_metadata_file(_meta_with_shot("../outside.png"))
+    assert not res_escape.ok
+    assert any("escapes allowed base directory" in i.message for i in res_escape.errors)
