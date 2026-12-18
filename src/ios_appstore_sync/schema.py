@@ -31,6 +31,7 @@ class AppLocalizationConfig:
     description: str
     subtitle: str | None = None
     promotional_text: str | None = None
+    whats_new: str | None = None
     keywords: str | None = None
     support_url: str | None = None
     marketing_url: str | None = None
@@ -165,6 +166,7 @@ def parse_metadata(raw: dict[str, Any], source_path: Path | None = None) -> Meta
                 description=str(entry.get("description", "")),
                 subtitle=_opt_str(entry, "subtitle"),
                 promotional_text=_opt_str(entry, "promotionalText"),
+                whats_new=_opt_str(entry, "whatsNew"),
                 keywords=_opt_str(entry, "keywords"),
                 support_url=_opt_str(entry, "supportUrl"),
                 marketing_url=_opt_str(entry, "marketingUrl"),

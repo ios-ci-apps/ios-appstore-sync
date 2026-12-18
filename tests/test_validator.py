@@ -267,3 +267,43 @@ def test_iap_review_screenshot_validation(tmp_path: Path) -> None:
     res_escape = validate_metadata_file(_meta_with_shot("../outside.png"))
     assert not res_escape.ok
     assert any("escapes allowed base directory" in i.message for i in res_escape.errors)
+
+
+def test_whats_new_valid_and_absent_pass() -> None:
+    raw = _base_metadata()
+    assert validate_metadata_dict(raw).ok  # absent key is fine
+    raw["localizations"]["en-US"]["whatsNew"] = "Bug fixes and a new dark theme."
+    assert validate_metadata_dict(raw).ok
+    raw["localizations"]["en-US"]["whatsNew"] = "W" * 4000
+    assert validate_metadata_dict(raw).ok
+
+
+@pytest.mark.parametrize("value", ["", "   \n"])
+def test_whats_new_empty_rejected(value: str) -> None:
+    raw = _base_metadata()
+    raw["localizations"]["en-US"]["whatsNew"] = value
+    res = validate_metadata_dict(raw)
+    assert not res.ok
+    assert "localizations.en-US.whatsNew" in {i.path for i in res.errors}
+
+
+def test_whats_new_too_long_and_wrong_type_rejected() -> None:
+    raw = _base_metadata()
+    raw["localizations"]["en-US"]["whatsNew"] = "W" * 4001
+    res = validate_metadata_dict(raw)
+    assert not res.ok
+    assert "localizations.en-US.whatsNew" in {i.path for i in res.errors}
+
+    raw["localizations"]["en-US"]["whatsNew"] = 5
+    res = validate_metadata_dict(raw)
+    assert not res.ok
+    assert any(i.path == "localizations.en-US.whatsNew" and "string" in i.message for i in res.errors)
+
+
+def test_whats_new_forbidden_pattern_detected() -> None:
+    raw = _base_metadata()
+    raw["validation"] = {"forbiddenPatterns": [r"\bTODO\b"]}
+    raw["localizations"]["en-US"]["whatsNew"] = "TODO write release notes"
+    res = validate_metadata_dict(raw)
+    assert not res.ok
+    assert "localizations.en-US.whatsNew" in {i.path for i in res.errors}

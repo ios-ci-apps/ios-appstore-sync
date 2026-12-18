@@ -23,6 +23,7 @@ from ios_appstore_sync.sync import (
     NonEditableAppInfoError,
     NonEditableVersionError,
     SyncOptions,
+    WhatsNewError,
     sync_metadata,
     write_step_summary,
 )
@@ -70,6 +71,7 @@ class MockASCServer:
     iap_locs: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     iap_price_points: dict[str, list[dict[str, Any]]] = field(default_factory=dict)
     iap_price_schedules: dict[str, dict[str, Any]] = field(default_factory=dict)
+    whats_new_reject_status: int | None = None
     requests: list[RecordedRequest] = field(default_factory=list)
     _counter: int = 100
 
@@ -193,6 +195,26 @@ class MockASCServer:
         # Version Localizations
         if method == "GET" and path.endswith("/appStoreVersionLocalizations"):
             return self._json_resp(200, {"data": self.version_locs})
+
+        if (
+            method in {"POST", "PATCH"}
+            and path.startswith("/v1/appStoreVersionLocalizations")
+            and self.whats_new_reject_status is not None
+            and "whatsNew" in payload["data"]["attributes"]
+        ):
+            return self._json_resp(
+                self.whats_new_reject_status,
+                {
+                    "errors": [
+                        {
+                            "code": "ENTITY_ERROR.ATTRIBUTE.INVALID",
+                            "title": "An attribute value is not valid.",
+                            "detail": "whatsNew cannot be edited at this time.",
+                            "source": {"pointer": "/data/attributes/whatsNew"},
+                        }
+                    ]
+                },
+            )
 
         if method == "POST" and path == "/v1/appStoreVersionLocalizations":
             new_id = self._next_id("vloc")
@@ -1228,3 +1250,164 @@ def test_availability_rejects_unknown_territory_code() -> None:
             config,
             SyncOptions(dry_run=False, sync_availability=True, sync_pricing=False, sync_iap=False),
         )
+
+
+_LIVE_PREDECESSOR = {
+    "id": "ver-live",
+    "type": "appStoreVersions",
+    "attributes": {"versionString": "0.9.0", "platform": "IOS", "appStoreState": "READY_FOR_SALE"},
+}
+
+
+def _whats_new_server(**kwargs: Any) -> MockASCServer:
+    """Server whose en-US version localization already matches the sample config."""
+    return MockASCServer(
+        extra_versions=[_LIVE_PREDECESSOR],
+        version_locs=[
+            {
+                "id": "vloc-en",
+                "attributes": {
+                    "locale": "en-US",
+                    "promotionalText": "Stay focused offline.",
+                    "description": "Offline daily planner.",
+                    "keywords": "planner,agenda,offline",
+                    "supportUrl": "https://example.com/support",
+                    "marketingUrl": "https://example.com",
+                    "whatsNew": "Old notes",
+                },
+            }
+        ],
+        **kwargs,
+    )
+
+
+def _whats_new_config(whats_new: str | None) -> Any:
+    raw = _sample_config()
+    del raw["localizations"]["zh-Hant"]
+    if whats_new is not None:
+        raw["localizations"]["en-US"]["whatsNew"] = whats_new
+    return parse_metadata(raw)
+
+
+def _vloc_requests(server: MockASCServer, method: str) -> list[RecordedRequest]:
+    return [r for r in server.requests if r.method == method and "/v1/appStoreVersionLocalizations" in r.path]
+
+
+def test_parse_whats_new() -> None:
+    assert _whats_new_config("Bug fixes.").localizations["en-US"].whats_new == "Bug fixes."
+    assert _whats_new_config(None).localizations["en-US"].whats_new is None
+
+
+def test_whats_new_dry_run_diff_is_read_only() -> None:
+    server = _whats_new_server()
+    client = ASCClient(_dummy_auth(), read_only=True, transport=server.transport)
+
+    report = sync_metadata(client, _whats_new_config("Bug fixes."), SyncOptions(dry_run=True))
+
+    assert all(req.method == "GET" for req in server.requests)
+    entry = next(e for e in report.entries if e.resource == "appStoreVersionLocalization")
+    assert entry.action == "UPDATE"
+    assert entry.details == "fields=whatsNew"
+
+
+def test_whats_new_patch_sends_only_whats_new_when_only_it_changed() -> None:
+    server = _whats_new_server()
+    client = ASCClient(_dummy_auth(), read_only=False, transport=server.transport)
+
+    sync_metadata(client, _whats_new_config("Bug fixes."), SyncOptions(dry_run=False))
+
+    patches = _vloc_requests(server, "PATCH")
+    assert len(patches) == 1
+    assert patches[0].body["data"]["attributes"] == {"whatsNew": "Bug fixes."}
+
+
+def test_whats_new_unchanged_sends_nothing() -> None:
+    server = _whats_new_server()
+    client = ASCClient(_dummy_auth(), read_only=False, transport=server.transport)
+
+    report = sync_metadata(client, _whats_new_config("Old notes"), SyncOptions(dry_run=False))
+
+    assert _vloc_requests(server, "PATCH") == []
+    assert any(
+        e.resource == "appStoreVersionLocalization" and e.action == "UNCHANGED" for e in report.entries
+    )
+
+
+def test_absent_whats_new_key_sends_nothing_and_does_not_clear() -> None:
+    server = _whats_new_server()
+    client = ASCClient(_dummy_auth(), read_only=False, transport=server.transport)
+
+    sync_metadata(client, _whats_new_config(None), SyncOptions(dry_run=False))
+
+    assert _vloc_requests(server, "PATCH") == []
+    assert _vloc_requests(server, "POST") == []
+    # The live-predecessor lookup is only needed when whatsNew is configured.
+    assert not any(r.path == "/v1/apps/app-1/appStoreVersions" and not r.query for r in server.requests)
+
+
+def test_whats_new_included_when_creating_localization() -> None:
+    server = _whats_new_server()
+    server.version_locs = []
+    client = ASCClient(_dummy_auth(), read_only=False, transport=server.transport)
+
+    sync_metadata(client, _whats_new_config("Bug fixes."), SyncOptions(dry_run=False))
+
+    posts = _vloc_requests(server, "POST")
+    assert len(posts) == 1
+    assert posts[0].body["data"]["attributes"]["whatsNew"] == "Bug fixes."
+
+
+def test_whats_new_on_first_version_reports_locale_error_and_syncs_other_fields() -> None:
+    server = _whats_new_server()
+    server.extra_versions = []  # no released predecessor
+    server.version_locs[0]["attributes"]["description"] = "Old description"
+    client = ASCClient(_dummy_auth(), read_only=False, transport=server.transport)
+
+    with pytest.raises(WhatsNewError, match=r"locale 'en-US'.*first version") as excinfo:
+        sync_metadata(client, _whats_new_config("Bug fixes."), SyncOptions(dry_run=False))
+
+    patches = _vloc_requests(server, "PATCH")
+    assert len(patches) == 1
+    assert patches[0].body["data"]["attributes"] == {"description": "Offline daily planner."}
+    report = excinfo.value.partial_report  # type: ignore[attr-defined]
+    assert any(e.action == "SKIPPED" and e.resource.endswith(".whatsNew") for e in report.entries)
+
+
+def test_whats_new_first_version_dry_run_stays_read_only_and_errors() -> None:
+    server = _whats_new_server()
+    server.extra_versions = []
+    client = ASCClient(_dummy_auth(), read_only=True, transport=server.transport)
+
+    with pytest.raises(WhatsNewError, match="en-US"):
+        sync_metadata(client, _whats_new_config("Bug fixes."), SyncOptions(dry_run=True))
+
+    assert all(req.method == "GET" for req in server.requests)
+
+
+@pytest.mark.parametrize("status", [409, 422])
+def test_whats_new_api_rejection_names_locale_and_still_patches_other_fields(status: int) -> None:
+    server = _whats_new_server(whats_new_reject_status=status)
+    server.version_locs[0]["attributes"]["description"] = "Old description"
+    client = ASCClient(_dummy_auth(), read_only=False, transport=server.transport)
+
+    with pytest.raises(WhatsNewError, match=rf"locale 'en-US'.*HTTP {status}.*whatsNew") as excinfo:
+        sync_metadata(client, _whats_new_config("Bug fixes."), SyncOptions(dry_run=False))
+
+    patches = _vloc_requests(server, "PATCH")
+    assert [p.body["data"]["attributes"] for p in patches] == [
+        {"description": "Offline daily planner.", "whatsNew": "Bug fixes."},
+        {"description": "Offline daily planner."},
+    ]
+    report = excinfo.value.partial_report  # type: ignore[attr-defined]
+    update = next(e for e in report.entries if e.resource == "appStoreVersionLocalization")
+    assert update.details == "fields=description"
+
+
+def test_whats_new_api_rejection_when_only_whats_new_changed() -> None:
+    server = _whats_new_server(whats_new_reject_status=409)
+    client = ASCClient(_dummy_auth(), read_only=False, transport=server.transport)
+
+    with pytest.raises(WhatsNewError, match="locale 'en-US'"):
+        sync_metadata(client, _whats_new_config("Bug fixes."), SyncOptions(dry_run=False))
+
+    assert len(_vloc_requests(server, "PATCH")) == 1  # no retry with an empty attribute set
