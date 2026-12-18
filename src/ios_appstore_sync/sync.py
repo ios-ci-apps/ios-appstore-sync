@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Literal
 
-from ios_appstore_sync.asc_client import ASCClient, ASCError
+from ios_appstore_sync.asc_client import ASCAPIError, ASCClient, ASCError
 from ios_appstore_sync.schema import (
     AppPricingConfig,
     AvailabilityConfig,
@@ -54,6 +55,10 @@ class NonEditableAppInfoError(ASCError):
 
 class LiveAppChangeError(ASCError):
     """Raised when an immediate app-level mutation is attempted on a live app without confirmation."""
+
+
+class WhatsNewError(ASCError):
+    """Raised after a sync when App Store Connect cannot accept ``whatsNew`` for one or more locales."""
 
 
 @dataclass(frozen=True)
@@ -210,6 +215,9 @@ class _LiveAppGuard:
                     found.append((ver_str, state))
             self._live_versions = found
         return self._live_versions
+
+    def has_live_version(self) -> bool:
+        return bool(self._get_live_versions())
 
     def ensure_allowed(self, resource: str, target: str) -> None:
         if self._options.dry_run or self._options.allow_live_changes:
@@ -470,8 +478,17 @@ def _sync_version_localizations(
     config: MetadataConfig,
     options: SyncOptions,
     report: SyncReport,
+    live_guard: _LiveAppGuard | None = None,
+    whats_new_errors: list[str] | None = None,
 ) -> dict[str, str]:
-    """Sync appStoreVersionLocalizations and return locale -> localization_id map."""
+    """Sync appStoreVersionLocalizations and return locale -> localization_id map.
+
+    ``whatsNew`` problems (no released predecessor, or ASC answering 409/422 for the field) are
+    appended to ``whats_new_errors`` so the caller can fail loudly after the remaining fields and
+    steps were synced.
+    """
+    if whats_new_errors is None:
+        whats_new_errors = []
     by_locale: dict[str, dict[str, Any]] = {}
     if version_id is not None:
         existing = client.get_all(f"/v1/appStoreVersions/{version_id}/appStoreVersionLocalizations")
@@ -486,6 +503,23 @@ def _sync_version_localizations(
         desired: dict[str, Any] = {"description": loc.description}
         if loc.promotional_text is not None:
             desired["promotionalText"] = loc.promotional_text
+        if loc.whats_new is not None:
+            if live_guard is not None and not live_guard.has_live_version():
+                # ASC rejects whatsNew on an app's first version; skip the field but sync the rest.
+                msg = (
+                    f"locale '{locale}': whatsNew cannot be set because app has no previously released "
+                    f"version (App Store Connect rejects 'What's New' on an app's first version). "
+                    "Remove whatsNew from this locale until the app has a released version."
+                )
+                whats_new_errors.append(msg)
+                report.add(
+                    "SKIPPED",
+                    "appStoreVersionLocalization.whatsNew",
+                    locale,
+                    "no previously released version",
+                )
+            else:
+                desired["whatsNew"] = loc.whats_new
         if loc.keywords is not None:
             desired["keywords"] = loc.keywords
         if loc.support_url is not None:
@@ -494,29 +528,37 @@ def _sync_version_localizations(
             desired["marketingUrl"] = loc.marketing_url
 
         if locale not in by_locale:
+            fields = set(desired)
             if not options.dry_run and version_id is not None:
-                created = client.post(
-                    "/v1/appStoreVersionLocalizations",
-                    {
-                        "data": {
-                            "type": "appStoreVersionLocalizations",
-                            "attributes": {"locale": locale, **desired},
-                            "relationships": {
-                                "appStoreVersion": {
-                                    "data": {"type": "appStoreVersions", "id": version_id}
+                created, rejected = _send_version_localization(
+                    lambda attrs, locale=locale: client.post(
+                        "/v1/appStoreVersionLocalizations",
+                        {
+                            "data": {
+                                "type": "appStoreVersionLocalizations",
+                                "attributes": {"locale": locale, **attrs},
+                                "relationships": {
+                                    "appStoreVersion": {
+                                        "data": {"type": "appStoreVersions", "id": version_id}
+                                    },
                                 },
-                            },
-                        }
-                    },
+                            }
+                        },
+                    ),
+                    desired,
+                    locale,
+                    whats_new_errors,
                 )
-                created_id = (created.get("data") or {}).get("id")
+                if rejected:
+                    fields.discard("whatsNew")
+                created_id = ((created or {}).get("data") or {}).get("id")
                 if created_id:
                     loc_ids[locale] = str(created_id)
             report.add(
                 "CREATE",
                 "appStoreVersionLocalization",
                 locale,
-                f"fields={','.join(sorted(desired))}",
+                f"fields={','.join(sorted(fields))}",
             )
             continue
 
@@ -528,24 +570,61 @@ def _sync_version_localizations(
             report.add("UNCHANGED", "appStoreVersionLocalization", locale)
             continue
 
+        fields = set(diff)
         if not options.dry_run:
-            client.patch(
-                f"/v1/appStoreVersionLocalizations/{cur_id}",
-                {
-                    "data": {
-                        "type": "appStoreVersionLocalizations",
-                        "id": cur_id,
-                        "attributes": diff,
-                    }
-                },
+            _, rejected = _send_version_localization(
+                lambda attrs, cur_id=cur_id: client.patch(
+                    f"/v1/appStoreVersionLocalizations/{cur_id}",
+                    {
+                        "data": {
+                            "type": "appStoreVersionLocalizations",
+                            "id": cur_id,
+                            "attributes": attrs,
+                        }
+                    },
+                ),
+                diff,
+                locale,
+                whats_new_errors,
             )
+            if rejected:
+                fields.discard("whatsNew")
+        if not fields:
+            report.add("UNCHANGED", "appStoreVersionLocalization", locale)
+            continue
         report.add(
             "UPDATE",
             "appStoreVersionLocalization",
             locale,
-            f"fields={','.join(sorted(diff))}",
+            f"fields={','.join(sorted(fields))}",
         )
     return loc_ids
+
+
+def _send_version_localization(
+    send: Callable[[dict[str, Any]], dict[str, Any]],
+    attrs: dict[str, Any],
+    locale: str,
+    whats_new_errors: list[str],
+) -> tuple[dict[str, Any] | None, bool]:
+    """Send a version-localization write; isolate an ASC 409/422 on ``whatsNew`` from other fields.
+
+    Returns ``(response, whats_new_rejected)``. When ASC rejects the request because of ``whatsNew``
+    (not editable on this version / first version), the error is recorded for ``locale`` and the
+    request is retried once without ``whatsNew`` so the other fields are still applied.
+    """
+    try:
+        return send(attrs), False
+    except ASCAPIError as exc:
+        if exc.status not in (409, 422) or "whatsNew" not in attrs or "whatsNew" not in exc.detail:
+            raise
+        whats_new_errors.append(
+            f"locale '{locale}': App Store Connect rejected whatsNew (HTTP {exc.status}): {exc.detail}"
+        )
+        rest = {k: v for k, v in attrs.items() if k != "whatsNew"}
+        if not rest:
+            return None, True
+        return send(rest), True
 
 
 def _sync_review_detail(
@@ -1237,13 +1316,20 @@ def sync_metadata(
         _sync_categories(client, app_info, config, opts, report)
         _sync_app_info_localizations(client, app_info_id, config, opts, report)
 
-        version_loc_ids = _sync_version_localizations(client, version_id, config, opts, report)
+        whats_new_errors: list[str] = []
+        version_loc_ids = _sync_version_localizations(
+            client, version_id, config, opts, report, live_guard, whats_new_errors
+        )
         _sync_review_detail(client, version_id, config.review_detail, opts, report)
         _sync_availability(client, app_id, config.availability, opts, report, live_guard)
         _sync_app_pricing(client, app_id, config.app_pricing, opts, report, live_guard)
         iap_ids = _sync_in_app_purchases(client, app_id, config, opts, report, live_guard)
 
         _sync_screenshots_phase(client, version_loc_ids, iap_ids, config, opts, report)
+        if whats_new_errors:
+            raise WhatsNewError(
+                "whatsNew was not applied (all other fields were synced): " + " | ".join(whats_new_errors)
+            )
     except Exception as exc:
         exc.partial_report = report  # type: ignore[attr-defined]
         raise

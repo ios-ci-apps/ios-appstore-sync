@@ -25,6 +25,22 @@ A reusable CLI and composite GitHub Action that validates metadata, composites b
 - **Omitted or `null` fields cannot clear existing values:** The diff engine (`_changed_fields`) intentionally skips `None` values, so omitting a field or setting it to `null` in `metadata.json` leaves whatever is currently stored in App Store Connect untouched (preventing accidental destructive wipes).
 - **Explicit empty string `""`:** To clear an optional text field (such as `subtitle`, `promotionalText`, `keywords`, `marketingUrl`, or `reviewDetail` notes) where App Store Connect allows empty strings, pass `""` explicitly. For fields where ASC rejects empty strings (for example clearing a secondary category), clear them directly in App Store Connect.
 
+## What's New (`whatsNew`)
+
+Each entry under `localizations` may carry an optional `whatsNew` string: the App Store version's "What's New" release notes (ASC `appStoreVersionLocalizations.whatsNew`).
+
+```json
+"en-US": {
+  "name": "Vector Sketch",
+  "description": "…",
+  "whatsNew": "Faster SVG export and a new dark theme."
+}
+```
+
+- **Validation:** must be a string of 1–4000 characters (an empty string is rejected) and is checked against `validation.forbiddenPatterns` like other user-facing copy.
+- **Omitted or `null`:** `whatsNew` is never sent and never cleared, so whatever is stored in App Store Connect stays untouched. Only changed values are PATCHed; `dry-run` shows `whatsNew` in the `fields=` column of the diff.
+- **First version / not editable:** ASC rejects `whatsNew` on an app's first version (no previously released version) and when it is not editable. In that case the sync still applies the locale's other fields, then fails with an error naming each affected locale. Remove `whatsNew` from that locale (or keep it only for updates) to avoid the error. There is no extra action input: `whatsNew` is part of the normal localization sync.
+
 ## Quick start
 
 1. Copy starter configs from [`examples/`](examples/) into your app repository (e.g. `appstore/`):

@@ -22,6 +22,7 @@ LIMIT_APP_NAME_CHARS = 30
 LIMIT_SUBTITLE_CHARS = 30
 LIMIT_PROMOTIONAL_TEXT_CHARS = 170
 LIMIT_DESCRIPTION_CHARS = 4000
+LIMIT_WHATS_NEW_CHARS = 4000
 LIMIT_KEYWORDS_UTF8_BYTES = 100
 LIMIT_IAP_NAME_CHARS = 30
 LIMIT_IAP_DESCRIPTION_CHARS = 55
@@ -287,6 +288,23 @@ def validate_metadata_dict(
                             f"exceeds Apple's {LIMIT_PROMOTIONAL_TEXT_CHARS}-character limit (got {len(promo)}).",
                         )
                     user_facing_fields.append((f"{prefix}.promotionalText", promo))
+
+            whats_new = entry.get("whatsNew")
+            if whats_new is not None:
+                if not isinstance(whats_new, str):
+                    result.add_error(f"{prefix}.whatsNew", "must be a string.")
+                elif not whats_new.strip():
+                    result.add_error(
+                        f"{prefix}.whatsNew",
+                        "must be a non-empty string (omit the key to leave What's New untouched).",
+                    )
+                else:
+                    if len(whats_new) > LIMIT_WHATS_NEW_CHARS:
+                        result.add_error(
+                            f"{prefix}.whatsNew",
+                            f"exceeds Apple's {LIMIT_WHATS_NEW_CHARS}-character limit (got {len(whats_new)}).",
+                        )
+                    user_facing_fields.append((f"{prefix}.whatsNew", whats_new))
 
             desc = entry.get("description")
             if not isinstance(desc, str) or not desc.strip():
